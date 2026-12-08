@@ -38,6 +38,9 @@ const DEFAULT_PENDING_LIMIT = 100;
 const MAX_PENDING_LIMIT = 500;
 const MAX_SEARCH_LIMIT = 50;
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
+const LANGUAGE_PATTERN = /^[a-z]{2,3}$/; // subetiqueta principal de BCP 47: "es", "en", "zho"
+// Con filtro de idioma, la búsqueda semántica consulta más vecinos y filtra en D1 (Vectorize no filtra sin índice de metadatos).
+const LANGUAGE_FILTER_TOP_K = 50;
 
 class HttpError extends Error {
   constructor(
@@ -114,10 +117,13 @@ async function putDocument(req: Request, env: Env): Promise<Response> {
   const url = requireURL(body.url);
   const title = optionalString(body.title, "title", MAX_TITLE_LENGTH);
   const content = requireString(body.content, "content", MAX_CONTENT_LENGTH);
-  const metadataJSON = JSON.stringify(optionalObject(body.metadata, "metadata"));
+  const metadata = optionalObject(body.metadata, "metadata");
+  const metadataJSON = JSON.stringify(metadata);
   if (metadataJSON.length > MAX_METADATA_LENGTH) {
-    throw new HttpError(400, "metadata demasiado grande");
+    throw new HttpError(400, "metadata too large");
   }
+  // language es un campo propio; si falta, se usa el que venía en metadata (formato anterior).
+  const language = optionalLanguage(body.language ?? metadata.language);
   const version = optionalInt(body.version, "version", 1, 1, Number.MAX_SAFE_INTEGER);
   const contentHash = optionalHash(body.content_hash, "content_hash") ?? (await sha256Hex(content));
   const duplicateOf = optionalHash(body.duplicate_of, "duplicate_of") ?? "";
@@ -140,13 +146,14 @@ async function putDocument(req: Request, env: Env): Promise<Response> {
   // El documento queda `pending` hasta que Vectorize confirme su vector.
   const statements: D1PreparedStatement[] = [
     env.DB.prepare(
-      `INSERT INTO documents (id, url, title, content, metadata, version, content_hash, duplicate_of, chunk_count, embedding_model, index_state, indexed_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)
+      `INSERT INTO documents (id, url, title, content, language, metadata, version, content_hash, duplicate_of, chunk_count, embedding_model, index_state, indexed_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          index_state = 'pending',
          indexed_at = NULL,
          title = excluded.title,
          content = excluded.content,
+         language = excluded.language,
          metadata = excluded.metadata,
          version = excluded.version,
          content_hash = excluded.content_hash,
@@ -159,6 +166,7 @@ async function putDocument(req: Request, env: Env): Promise<Response> {
       url,
       title,
       content,
+      language,
       metadataJSON,
       version,
       contentHash,
@@ -214,7 +222,7 @@ async function putDocument(req: Request, env: Env): Promise<Response> {
 /** GET /v1/documents/:id */
 async function getDocument(id: string, env: Env): Promise<Response> {
   const row = await env.DB.prepare(
-    `SELECT id, url, title, content, metadata, version, content_hash, duplicate_of, chunk_count, embedding_model, index_state, indexed_at, created_at, updated_at
+    `SELECT id, url, title, content, language, metadata, version, content_hash, duplicate_of, chunk_count, embedding_model, index_state, indexed_at, created_at, updated_at
        FROM documents WHERE id = ?`,
   )
     .bind(id)
@@ -326,6 +334,7 @@ const SNIPPET_TOKENS = 16;
  * - query: palabras (todas deben aparecer) y frases entre comillas ("caché del navegador").
  *   Los caracteres de sintaxis de FTS5 se tratan como texto, así que una consulta nunca falla por sintaxis.
  * - source: "html" o "markdown", según el documento. url_prefix: solo documentos cuya URL empieza así.
+ * - language: código de idioma ("es", "en-US" → "en"); solo documentos en ese idioma.
  * - Los fragmentos destacados llevan <mark>…</mark>; el texto no viene escapado, escápalo antes de mostrarlo como HTML.
  */
 async function searchLexical(req: Request, env: Env): Promise<Response> {
@@ -337,11 +346,13 @@ async function searchLexical(req: Request, env: Env): Promise<Response> {
   const source = body.source === undefined || body.source === null ? null : optionalSource(body.source);
   const prefix = body.url_prefix === undefined || body.url_prefix === null ? null : optionalURLPrefix(body.url_prefix);
   const likePattern = prefix === null ? null : `${prefix.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
+  const language = body.language === undefined || body.language === null ? null : optionalLanguage(body.language);
 
   const where = `chunks_fts MATCH ?1
        AND (?2 IS NULL OR json_extract(d.metadata, '$.source') = ?2)
-       AND (?3 IS NULL OR d.url LIKE ?3 ESCAPE '\\')`;
-  const filters = [match, source, likePattern];
+       AND (?3 IS NULL OR d.url LIKE ?3 ESCAPE '\\')
+       AND (?4 IS NULL OR d.language = ?4)`;
+  const filters = [match, source, likePattern, language];
 
   const total = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM chunks_fts JOIN chunks c ON c.rowid = chunks_fts.rowid
@@ -351,14 +362,14 @@ async function searchLexical(req: Request, env: Env): Promise<Response> {
     .first<{ n: number }>();
 
   const { results } = await env.DB.prepare(
-    `SELECT c.id AS chunk_id, c.document_id, c.ordinal, c.heading, d.url, d.title,
+    `SELECT c.id AS chunk_id, c.document_id, c.ordinal, c.heading, d.url, d.title, d.language,
             snippet(chunks_fts, 1, '<mark>', '</mark>', '…', ${SNIPPET_TOKENS}) AS snippet,
             bm25(chunks_fts) AS rank
        FROM chunks_fts JOIN chunks c ON c.rowid = chunks_fts.rowid
        JOIN documents d ON d.id = c.document_id
       WHERE ${where}
       ORDER BY rank, c.document_id, c.ordinal
-      LIMIT ?4 OFFSET ?5`,
+      LIMIT ?5 OFFSET ?6`,
   )
     .bind(...filters, limit, offset)
     .all<{
@@ -368,6 +379,7 @@ async function searchLexical(req: Request, env: Env): Promise<Response> {
       heading: string;
       url: string;
       title: string;
+      language: string;
       snippet: string;
       rank: number;
     }>();
@@ -403,6 +415,19 @@ function optionalSource(v: unknown): string {
   return v;
 }
 
+/** Normaliza un idioma a su subetiqueta principal en minúsculas. Vacío o ausente devuelve "". */
+function optionalLanguage(v: unknown): string {
+  if (v === undefined || v === null || v === "") return "";
+  if (typeof v !== "string") {
+    throw new HttpError(400, "language must be a language code such as \"es\" or \"en-US\"");
+  }
+  const primary = v.trim().split(/[-_]/)[0].toLowerCase();
+  if (!LANGUAGE_PATTERN.test(primary)) {
+    throw new HttpError(400, "language must be a language code such as \"es\" or \"en-US\"");
+  }
+  return primary;
+}
+
 function optionalURLPrefix(v: unknown): string {
   if (typeof v !== "string" || v.length > MAX_URL_LENGTH || !/^https?:\/\//.test(v)) {
     throw new HttpError(400, "url_prefix debe ser una URL http o https");
@@ -410,7 +435,10 @@ function optionalURLPrefix(v: unknown): string {
   return v;
 }
 
-/** POST /v1/search: búsqueda semántica. Body: {query, limit?}. La consulta se vectoriza con el mismo modelo. */
+/**
+ * POST /v1/search: búsqueda semántica. Body: {query, limit?, language?}. La consulta se vectoriza con el mismo modelo.
+ * Con language, solo devuelve documentos de ese idioma; puede devolver menos de limit si hay pocos.
+ */
 async function search(req: Request, env: Env): Promise<Response> {
   const body = await readJSON(req);
   const query = requireString(body.query, "query", 1_000).trim();
@@ -418,9 +446,10 @@ async function search(req: Request, env: Env): Promise<Response> {
     throw new HttpError(400, "query no puede estar vacía");
   }
   const limit = optionalInt(body.limit, "limit", DEFAULT_SEARCH_LIMIT, 1, MAX_SEARCH_LIMIT);
+  const language = optionalLanguage(body.language);
   const [vector] = await embedMany(env, [query]);
 
-  const matches = await env.VECTORS.query(vector, { topK: limit });
+  const matches = await env.VECTORS.query(vector, { topK: language ? LANGUAGE_FILTER_TOP_K : limit });
   if (matches.matches.length === 0) {
     return json({ results: [] });
   }
@@ -428,18 +457,19 @@ async function search(req: Request, env: Env): Promise<Response> {
   const ids = matches.matches.map((m) => m.id);
   const placeholders = ids.map(() => "?").join(", ");
   const { results: rows } = await env.DB.prepare(
-    `SELECT id, url, title, substr(content, 1, ${SNIPPET_CHARS}) AS snippet
+    `SELECT id, url, title, language, substr(content, 1, ${SNIPPET_CHARS}) AS snippet
        FROM documents WHERE id IN (${placeholders})`,
   )
     .bind(...ids)
-    .all<{ id: string; url: string; title: string; snippet: string }>();
+    .all<{ id: string; url: string; title: string; language: string; snippet: string }>();
 
-  // Mantiene el orden de relevancia que devolvió Vectorize.
+  // Mantiene el orden de relevancia que devolvió Vectorize y aplica el filtro de idioma.
   const byId = new Map(rows.map((r) => [r.id, r]));
   const results = matches.matches.flatMap((m) => {
     const row = byId.get(m.id);
-    return row ? [{ ...row, score: m.score }] : [];
-  });
+    if (!row || (language && row.language !== language)) return [];
+    return [{ ...row, score: m.score }];
+  }).slice(0, limit);
   return json({ results });
 }
 
@@ -487,6 +517,7 @@ interface DocumentRow {
   url: string;
   title: string;
   content: string;
+  language: string;
   metadata: string;
   version: number;
   content_hash: string;
@@ -515,6 +546,7 @@ function toDocument(row: DocumentRow) {
     url: row.url,
     title: row.title,
     content: row.content,
+    language: row.language,
     metadata: JSON.parse(row.metadata) as Record<string, unknown>,
     version: row.version,
     content_hash: row.content_hash,

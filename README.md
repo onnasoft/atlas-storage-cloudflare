@@ -40,12 +40,12 @@ Todas las rutas `/v1/*` exigen `Authorization: Bearer <STORAGE_TOKEN>`. `GET /he
 | Método | Ruta | Descripción |
 |---|---|---|
 | `GET` | `/health` | Estado del servicio. |
-| `PUT` | `/v1/documents` | Crea o actualiza un documento. Body: `{"url", "title"?, "content", "metadata"?, "version"?, "content_hash"?, "duplicate_of"?, "chunks"?}`. La identidad es la URL. El vector lo genera el servicio. |
+| `PUT` | `/v1/documents` | Crea o actualiza un documento. Body: `{"url", "title"?, "content", "language"?, "metadata"?, "version"?, "content_hash"?, "duplicate_of"?, "chunks"?}`. La identidad es la URL. El vector lo genera el servicio. `language` es un código de idioma (`es`, `en-US`); se guarda la subetiqueta principal en minúsculas. Si falta, se usa `metadata.language`. |
 | `GET` | `/v1/documents/{id}` | Devuelve el documento completo, con `version`, `content_hash`, `duplicate_of` y `chunk_count`. `id` es el SHA-256 de la URL. |
 | `GET` | `/v1/documents/{id}/chunks` | Devuelve los fragmentos en orden: `{"document_id", "chunks": [{id, ordinal, heading, text, hash}]}`. |
 | `DELETE` | `/v1/documents/{id}` | Borra el documento, sus fragmentos, su índice FTS y su vector. 404 si no existe. |
 | `GET` | `/v1/index/pending?limit=N` | Documentos cuyo vector no está confirmado en Vectorize (`index_state` = `pending`). `limit` de 1 a 500, por defecto 100. |
-| `POST` | `/v1/search/lexical` | Búsqueda de texto con FTS5 y ranking BM25. Body: `{"query", "limit"?, "offset"?, "source"?, "url_prefix"?}`. Devuelve `{results, total, limit, offset}`; cada resultado tiene `chunk_id`, `document_id`, `url`, `title`, `heading`, `ordinal`, `snippet` (con `<mark>`) y `score` (mayor es mejor). |
+| `POST` | `/v1/search/lexical` | Búsqueda de texto con FTS5 y ranking BM25. Body: `{"query", "limit"?, "offset"?, "source"?, "url_prefix"?, "language"?}`. Devuelve `{results, total, limit, offset}`; cada resultado tiene `chunk_id`, `document_id`, `url`, `title`, `heading`, `ordinal`, `snippet` (con `<mark>`) y `score` (mayor es mejor). |
 | `POST` | `/v1/search` | Búsqueda semántica. Body: `{"query", "limit"?}` (1 a 50, por defecto 10). La consulta se vectoriza con el mismo modelo que los documentos. |
 | `POST` | `/v1/index/reindex` | Vuelve a generar el vector de los documentos cuyo `embedding_model` no es el actual. Body opcional `{"limit"?}` (1 a 100, por defecto 50). Devuelve `{model, dimensions, processed, remaining}`; repetirlo hasta `remaining: 0`. |
 
@@ -71,6 +71,7 @@ Reglas de escritura:
 | `0001_documentos.sql` | Tabla `documents`. |
 | `0003_modelo_embedding.sql` | Columna `embedding_model` en `documents`. |
 | `0004_estado_indexacion.sql` | Columnas `index_state` (`pending` o `indexed`) e `indexed_at`. Los documentos que ya existían quedan `indexed`. |
+| `0005_idioma.sql` | Columna `language` y su índice. Rellena los documentos existentes desde `metadata.language`. |
 | `0002_fragmentos_fts.sql` | Columnas `version`, `content_hash`, `duplicate_of`, `chunk_count`; tabla `chunks` (índice `chunks_document`, único por documento y posición); tabla virtual FTS5 `chunks_fts` (contenido externo sobre `chunks`, tokenizador `unicode61 remove_diacritics 2`) y los triggers que la mantienen sincronizada. |
 
 ## Notas
@@ -82,3 +83,4 @@ Reglas de escritura:
 - Hay un vector por documento. Los vectores por fragmento llegan en la fase 6.
 - La búsqueda léxica tokeniza con `unicode61` (sin acentos) y ordena por BM25. Las palabras se combinan con AND; las frases van entre comillas. La consulta se construye citando cada término, así que los operadores de FTS5 (`OR`, `NEAR`, `*`, comillas sin cerrar) se buscan como texto y nunca fallan.
 - `source` filtra por el formato del documento (`html` o `markdown`) y `url_prefix` por el inicio de la URL.
+- `language` filtra por idioma en la búsqueda léxica (filtro SQL) y en la semántica. La semántica consulta 50 vecinos y filtra después, así que puede devolver menos resultados que `limit`. Vectorize no filtra por metadatos sin un índice de metadatos, que no está creado.

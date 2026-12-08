@@ -438,3 +438,69 @@ describe("evaluación de relevancia léxica", () => {
     expect(mrr).toBe(1);
   });
 });
+
+// ---------- Idioma del documento ----------
+
+describe("idioma del documento", () => {
+  it("guarda la subetiqueta principal en minúsculas", async () => {
+    const res = await call("PUT", "/v1/documents", { ...docBase, url: "https://lang.org/mx", language: "es-MX", chunks: fragmentos(["hola"]) });
+    expect(res.status).toBe(200);
+    const { id } = (await res.json()) as { id: string };
+    const doc = (await (await call("GET", `/v1/documents/${id}`)).json()) as { language: string };
+    expect(doc.language).toBe("es");
+  });
+
+  it("sin el campo language usa metadata.language, formato anterior de Atlas", async () => {
+    const id = await guardar("https://lang.org/meta", ["texto antiguo"], { source: "html", language: "EN_us" });
+    const doc = (await (await call("GET", `/v1/documents/${id}`)).json()) as { language: string };
+    expect(doc.language).toBe("en");
+  });
+
+  it("sin idioma queda vacío y no filtra", async () => {
+    const id = await guardar("https://lang.org/none", ["sin idioma"]);
+    const doc = (await (await call("GET", `/v1/documents/${id}`)).json()) as { language: string };
+    expect(doc.language).toBe("");
+  });
+
+  it("rechaza códigos de idioma que no son BCP 47 básicos", async () => {
+    for (const language of ["español", "e", "1234", 42]) {
+      const res = await call("PUT", "/v1/documents", { ...docBase, url: "https://lang.org/bad", language, chunks: fragmentos(["x"]) });
+      expect(res.status, String(language)).toBe(400);
+    }
+  });
+
+  it("la búsqueda léxica filtra por idioma y lo devuelve en cada resultado", async () => {
+    await guardar("https://idioma.org/es", ["la caché del navegador"], { source: "html", language: "es" });
+    await guardar("https://idioma.org/en", ["the browser cache"], { source: "html", language: "en-GB" });
+    await guardar("https://idioma.org/sin", ["cache sin idioma"]);
+
+    const enIngles = await buscar({ query: "cache", language: "en" });
+    expect(enIngles.results.map((r) => r.url)).toEqual(["https://idioma.org/en"]);
+    const enEspanol = await buscar({ query: "cache", language: "ES-mx" });
+    expect(enEspanol.results.map((r) => r.url)).toEqual(["https://idioma.org/es"]);
+    expect((await buscar({ query: "cache" })).total).toBe(3); // sin filtro, todos
+  });
+
+  it("la búsqueda semántica filtra por idioma y respeta limit", async () => {
+    const es = (await (await call("PUT", "/v1/documents", { ...docBase, url: "https://sem.org/es", language: "es", chunks: fragmentos(["a"]) })).json()) as { id: string };
+    const en = (await (await call("PUT", "/v1/documents", { ...docBase, url: "https://sem.org/en", language: "en", chunks: fragmentos(["b"]) })).json()) as { id: string };
+    const es2 = (await (await call("PUT", "/v1/documents", { ...docBase, url: "https://sem.org/es2", language: "es", chunks: fragmentos(["c"]) })).json()) as { id: string };
+    proximos = [
+      { id: en.id, score: 0.9 },
+      { id: es.id, score: 0.8 },
+      { id: es2.id, score: 0.7 },
+    ];
+
+    const res = await call("POST", "/v1/search", { query: "consulta", limit: 1, language: "es" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { results: { url: string }[] };
+    expect(body.results.map((r) => r.url)).toEqual(["https://sem.org/es"]);
+    expect(vectorCalls.queries.at(-1)?.topK).toBe(50);
+  });
+
+  it("la búsqueda semántica sin idioma conserva el topK del límite", async () => {
+    proximos = [];
+    await call("POST", "/v1/search", { query: "consulta", limit: 3 });
+    expect(vectorCalls.queries.at(-1)?.topK).toBe(3);
+  });
+});
