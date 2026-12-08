@@ -3,9 +3,11 @@
  *
  * - D1 guarda el documento completo (URL, título, contenido, metadatos, versión y hash),
  *   sus fragmentos (chunks) y un índice FTS5 para búsqueda léxica.
- * - Workers AI (@cf/baai/bge-m3, multilingüe) genera el vector de cada documento y de cada consulta.
- *   Es el único modelo del sistema: cada documento guarda el nombre del modelo que lo produjo.
- * - Vectorize guarda los vectores y responde a la búsqueda semántica.
+ * - Workers AI (@cf/baai/bge-m3, multilingüe) genera los vectores. Cada fragmento tiene su vector
+ *   (id del vector = id del fragmento); un documento sin fragmentos tiene un vector con su id.
+ *   Es el único modelo del sistema: cada fila guarda el nombre del modelo que produjo su vector.
+ * - Vectorize guarda los vectores y responde a la búsqueda semántica. D1 es la fuente de verdad:
+ *   un vector cuya fila ya no existe en D1 nunca se devuelve.
  *
  * Todas las rutas /v1/* exigen `Authorization: Bearer <STORAGE_TOKEN>`.
  * Las escrituras son idempotentes: reenviar el mismo documento deja el mismo estado.
@@ -20,8 +22,10 @@ export interface Env {
 
 const EMBEDDING_MODEL = "@cf/baai/bge-m3";
 const EMBEDDING_DIMENSIONS = 1024; // debe coincidir con el índice de Vectorize
-const MAX_EMBED_CHARS = 4_000; // título + contenido; el modelo admite más, pero el vector no mejora con ello
-const EMBED_BATCH = 20; // textos por llamada a Workers AI en el re-embebido
+const MAX_EMBED_CHARS = 4_000; // título + fragmento; el modelo admite más, pero el vector no mejora con ello
+const EMBED_BATCH = 20; // textos por llamada a Workers AI
+const VECTOR_BATCH = 100; // vectores por llamada a Vectorize upsert
+const VECTOR_DELETE_BATCH = 500; // ids por llamada a Vectorize deleteByIds
 const MAX_REINDEX_BATCH = 100;
 const MAX_BODY_CHARS = 2_000_000;
 const MAX_URL_LENGTH = 2048;
@@ -31,7 +35,7 @@ const MAX_METADATA_LENGTH = 10_000;
 const MAX_CHUNKS = 2_000;
 const MAX_CHUNK_TEXT = 10_000;
 const MAX_HEADING_LENGTH = 500;
-const CHUNK_ROWS_PER_INSERT = 10; // 6 parámetros por fila: 60 por sentencia
+const CHUNK_ROWS_PER_INSERT = 8; // 7 parámetros por fila: 56 por sentencia
 const SNIPPET_CHARS = 400;
 const DEFAULT_SEARCH_LIMIT = 10;
 const DEFAULT_PENDING_LIMIT = 100;
@@ -41,6 +45,9 @@ const HASH_PATTERN = /^[0-9a-f]{64}$/;
 const LANGUAGE_PATTERN = /^[a-z]{2,3}$/; // subetiqueta principal de BCP 47: "es", "en", "zho"
 // Con filtro de idioma, la búsqueda semántica consulta más vecinos y filtra en D1 (Vectorize no filtra sin índice de metadatos).
 const LANGUAGE_FILTER_TOP_K = 50;
+// Búsqueda híbrida: cuántos candidatos aporta cada lista antes de fusionarlas, y la constante k de Reciprocal Rank Fusion.
+const HYBRID_CANDIDATES = 50;
+const RRF_K = 60;
 
 class HttpError extends Error {
   constructor(
@@ -87,6 +94,9 @@ async function route(req: Request, url: URL, env: Env): Promise<Response> {
   if (path === "/v1/search/lexical" && req.method === "POST") {
     return searchLexical(req, env);
   }
+  if (path === "/v1/search/hybrid" && req.method === "POST") {
+    return searchHybrid(req, env);
+  }
   if (path === "/v1/index/pending" && req.method === "GET") {
     return listPending(url, env);
   }
@@ -110,7 +120,10 @@ async function route(req: Request, url: URL, env: Env): Promise<Response> {
  *
  * Si `chunks` viene en el cuerpo, reemplaza los fragmentos del documento; si no viene, los deja como están.
  * Una versión menor que la guardada se rechaza con 409: un reintento viejo no pisa un contenido más nuevo.
- * El vector lo genera el servicio con el modelo fijo EMBEDDING_MODEL.
+ *
+ * Vectores: solo se vectorizan los fragmentos nuevos o cambiados (y los que no tienen vector del modelo
+ * actual). Los vectores de fragmentos que ya no existen se borran. Si Vectorize falla después de escribir
+ * en D1, el documento queda `pending` y `reindex` completa lo que falta, porque los ids son deterministas.
  */
 async function putDocument(req: Request, env: Env): Promise<Response> {
   const body = await readJSON(req);
@@ -139,11 +152,28 @@ async function putDocument(req: Request, env: Env): Promise<Response> {
     throw new HttpError(409, `ya hay una versión más nueva (${stored.version})`);
   }
 
-  // Primero el vector: si Workers AI falla, no queda un documento sin vector.
-  const [vector] = await embedMany(env, [`${title}\n${content}`]);
+  const prior = chunks === undefined ? new Map<string, StoredChunk>() : await storedChunksMap(env, id);
+  const units = vectorUnits({ id, title, content }, chunks ?? null);
+  // Un fragmento sin cambios y con vector del modelo actual conserva su vector.
+  const reusable = new Set<string>();
+  for (const c of chunks ?? []) {
+    const p = prior.get(c.id);
+    if (p && p.heading === c.heading && p.text === c.text && p.hash === c.hash && p.embedding_model === EMBEDDING_MODEL) {
+      reusable.add(c.id);
+    }
+  }
+  const toEmbed = units.filter((u) => !reusable.has(u.vectorId));
+  // Primero los vectores: si Workers AI falla, no se escribe nada.
+  const vectors = await embedUnits(env, toEmbed);
+
+  // Vectores de fragmentos que dejan de existir. Se borran antes de escribir en D1: si esa escritura falla,
+  // el documento anterior se reintenta y vuelve a crear los vectores que falten.
+  const newIds = new Set(units.map((u) => u.vectorId));
+  const stale = chunks === undefined ? [] : [...prior.keys()].filter((cid) => !newIds.has(cid));
+  await deleteVectors(env, stale);
 
   // Documento y fragmentos en un solo lote de D1, que se aplica completo o no se aplica.
-  // El documento queda `pending` hasta que Vectorize confirme su vector.
+  // El documento queda `pending` hasta que Vectorize confirme sus vectores.
   const statements: D1PreparedStatement[] = [
     env.DB.prepare(
       `INSERT INTO documents (id, url, title, content, language, metadata, version, content_hash, duplicate_of, chunk_count, embedding_model, index_state, indexed_at, created_at, updated_at)
@@ -182,26 +212,41 @@ async function putDocument(req: Request, env: Env): Promise<Response> {
     statements.push(env.DB.prepare(`DELETE FROM chunks WHERE document_id = ?`).bind(id));
     for (let i = 0; i < chunks.length; i += CHUNK_ROWS_PER_INSERT) {
       const group = chunks.slice(i, i + CHUNK_ROWS_PER_INSERT);
-      const placeholders = group.map(() => "(?, ?, ?, ?, ?, ?)").join(", ");
+      const placeholders = group.map(() => "(?, ?, ?, ?, ?, ?, ?)").join(", ");
       statements.push(
         env.DB.prepare(
-          `INSERT INTO chunks (id, document_id, ordinal, heading, text, hash) VALUES ${placeholders}`,
-        ).bind(...group.flatMap((c) => [c.id, id, c.ordinal, c.heading, c.text, c.hash])),
+          `INSERT INTO chunks (id, document_id, ordinal, heading, text, hash, embedding_model) VALUES ${placeholders}`,
+        ).bind(
+          ...group.flatMap((c) => [c.id, id, c.ordinal, c.heading, c.text, c.hash, reusable.has(c.id) ? EMBEDDING_MODEL : ""]),
+        ),
       );
     }
   }
   await env.DB.batch(statements);
 
-  await env.VECTORS.upsert([{ id, values: vector, metadata: { url, model: embeddingModel } }]);
+  await upsertVectors(env, id, url, language, toEmbed, vectors);
+  if (chunks && chunks.length > 0) {
+    // El vector del documento completo de versiones anteriores ya no se usa.
+    await deleteVectors(env, [id]);
+  }
 
   // Solo se marca indexado la versión que se acaba de subir: si otra escritura llegó antes, no se toca.
   const indexedAt = new Date().toISOString();
-  await env.DB.prepare(
-    `UPDATE documents SET index_state = 'indexed', indexed_at = ?
-      WHERE id = ? AND version = ? AND content_hash = ?`,
-  )
-    .bind(indexedAt, id, version, contentHash)
-    .run();
+  const confirm: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `UPDATE documents SET index_state = 'indexed', indexed_at = ?
+        WHERE id = ? AND version = ? AND content_hash = ?`,
+    ).bind(indexedAt, id, version, contentHash),
+  ];
+  if (chunks && chunks.length > 0) {
+    confirm.push(
+      env.DB.prepare(
+        `UPDATE chunks SET embedding_model = ?
+          WHERE document_id = ? AND EXISTS (SELECT 1 FROM documents WHERE id = ? AND version = ? AND content_hash = ?)`,
+      ).bind(EMBEDDING_MODEL, id, id, version, contentHash),
+    );
+  }
+  await env.DB.batch(confirm);
 
   return json(
     {
@@ -211,6 +256,7 @@ async function putDocument(req: Request, env: Env): Promise<Response> {
       version,
       content_hash: contentHash,
       chunk_count: chunks?.length ?? null,
+      vector_count: units.length,
       embedding_model: embeddingModel,
       index_state: "indexed",
       updated_at: now,
@@ -234,9 +280,10 @@ async function getDocument(id: string, env: Env): Promise<Response> {
 }
 
 /**
- * POST /v1/index/reindex: vuelve a calcular el vector de los documentos cuyo `embedding_model` no es el
- * actual, leyendo el contenido de D1. Se llama repetidamente hasta que `remaining` sea 0.
- * Body opcional: {limit?} (1 a 100, por defecto 50).
+ * POST /v1/index/reindex: completa los vectores pendientes y recalcula los que son de otro modelo.
+ * Lee el contenido de D1 (no hace falta reenviar nada desde Atlas). Un documento con otro modelo
+ * se vectoriza entero; uno solo pendiente vuelve a vectorizar únicamente los fragmentos sin vector confirmado.
+ * Se llama repetidamente hasta que `remaining` sea 0. Body opcional: {limit?} (1 a 100, por defecto 50).
  */
 async function reindex(req: Request, env: Env): Promise<Response> {
   const raw = await req.text();
@@ -244,39 +291,74 @@ async function reindex(req: Request, env: Env): Promise<Response> {
   const limit = optionalInt(body.limit, "limit", 50, 1, MAX_REINDEX_BATCH);
 
   const { results } = await env.DB.prepare(
-    `SELECT id, url, title, content FROM documents WHERE embedding_model <> ? ORDER BY updated_at LIMIT ?`,
+    `SELECT id, embedding_model FROM documents
+      WHERE embedding_model <> ? OR index_state <> 'indexed'
+      ORDER BY updated_at LIMIT ?`,
   )
     .bind(EMBEDDING_MODEL, limit)
-    .all<{ id: string; url: string; title: string; content: string }>();
+    .all<{ id: string; embedding_model: string }>();
 
   let processed = 0;
-  for (let i = 0; i < results.length; i += EMBED_BATCH) {
-    const group = results.slice(i, i + EMBED_BATCH);
-    const vectors = await embedMany(
-      env,
-      group.map((d) => `${d.title}\n${d.content}`),
-    );
-    await env.VECTORS.upsert(group.map((d, j) => ({ id: d.id, values: vectors[j], metadata: { url: d.url, model: EMBEDDING_MODEL } })));
-    const now = new Date().toISOString();
-    await env.DB.batch(
-      group.map((d) =>
-        env.DB.prepare(
-          `UPDATE documents SET embedding_model = ?, index_state = 'indexed', indexed_at = ? WHERE id = ?`,
-        ).bind(EMBEDDING_MODEL, now, d.id),
-      ),
-    );
-    processed += group.length;
+  for (const d of results) {
+    await indexStored(env, d.id, d.embedding_model !== EMBEDDING_MODEL);
+    processed++;
   }
 
-  const remaining = await env.DB.prepare(`SELECT COUNT(*) AS n FROM documents WHERE embedding_model <> ?`)
+  const remaining = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM documents WHERE embedding_model <> ? OR index_state <> 'indexed'`,
+  )
     .bind(EMBEDDING_MODEL)
     .first<{ n: number }>();
   return json({ model: EMBEDDING_MODEL, dimensions: EMBEDDING_DIMENSIONS, processed, remaining: remaining?.n ?? 0 });
 }
 
 /**
+ * Vectoriza un documento ya guardado en D1 y marca sus fragmentos y su documento como indexados.
+ * force: vuelve a vectorizar todo (cambio de modelo); si no, solo lo que no tiene vector confirmado.
+ */
+async function indexStored(env: Env, docId: string, force: boolean): Promise<void> {
+  const doc = await env.DB.prepare(`SELECT id, url, title, content, language, content_hash FROM documents WHERE id = ?`)
+    .bind(docId)
+    .first<{ id: string; url: string; title: string; content: string; language: string; content_hash: string }>();
+  if (!doc) return;
+
+  const { results: stored } = await env.DB.prepare(
+    `SELECT id, ordinal, heading, text, hash, embedding_model FROM chunks WHERE document_id = ? ORDER BY ordinal`,
+  )
+    .bind(docId)
+    .all<StoredChunk>();
+  const chunkLevel = stored.length > 0;
+  const units = vectorUnits(doc, chunkLevel ? stored : null);
+  const reusable = new Set(force ? [] : stored.filter((c) => c.embedding_model === EMBEDDING_MODEL).map((c) => c.id));
+  const toEmbed = units.filter((u) => !reusable.has(u.vectorId));
+
+  const vectors = await embedUnits(env, toEmbed);
+  await upsertVectors(env, doc.id, doc.url, doc.language, toEmbed, vectors);
+  if (chunkLevel) {
+    await deleteVectors(env, [doc.id]);
+  }
+
+  const now = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `UPDATE documents SET embedding_model = ?, index_state = 'indexed', indexed_at = ?
+        WHERE id = ? AND content_hash = ?`,
+    ).bind(EMBEDDING_MODEL, now, doc.id, doc.content_hash),
+  ];
+  if (chunkLevel) {
+    statements.push(
+      env.DB.prepare(
+        `UPDATE chunks SET embedding_model = ?
+          WHERE document_id = ? AND EXISTS (SELECT 1 FROM documents WHERE id = ? AND content_hash = ?)`,
+      ).bind(EMBEDDING_MODEL, doc.id, doc.id, doc.content_hash),
+    );
+  }
+  await env.DB.batch(statements);
+}
+
+/**
  * GET /v1/index/pending?limit=N: documentos cuyo vector no está confirmado en Vectorize.
- * Un reintento de PUT los vuelve a indexar; el consumidor (Atlas) decide cuándo reintentar.
+ * Un reintento de PUT los vuelve a indexar; `reindex` también los completa desde D1.
  */
 async function listPending(url: URL, env: Env): Promise<Response> {
   const limit = optionalInt(
@@ -309,17 +391,21 @@ async function getChunks(id: string, env: Env): Promise<Response> {
   return json({ document_id: id, chunks: results });
 }
 
-/** DELETE /v1/documents/:id: borra el documento, sus fragmentos (y su índice FTS) y su vector. */
+/** DELETE /v1/documents/:id: borra el documento, sus fragmentos (y su índice FTS) y todos sus vectores. */
 async function deleteDocument(id: string, env: Env): Promise<Response> {
   const exists = await env.DB.prepare(`SELECT 1 FROM documents WHERE id = ?`).bind(id).first();
   if (!exists) {
     return json({ error: "documento no encontrado" }, 404);
   }
+  const { results: chunkIds } = await env.DB.prepare(`SELECT id FROM chunks WHERE document_id = ?`)
+    .bind(id)
+    .all<{ id: string }>();
   await env.DB.batch([
     env.DB.prepare(`DELETE FROM chunks WHERE document_id = ?`).bind(id),
     env.DB.prepare(`DELETE FROM documents WHERE id = ?`).bind(id),
   ]);
-  await env.VECTORS.deleteByIds([id]);
+  // Si esta llamada falla después de borrar en D1, los vectores huérfanos no se devuelven: su fila ya no existe.
+  await deleteVectors(env, [id, ...chunkIds.map((c) => c.id)]);
   return new Response(null, { status: 204 });
 }
 
@@ -327,10 +413,28 @@ const MAX_LEXICAL_QUERY = 500;
 const MAX_LEXICAL_OFFSET = 10_000;
 const SNIPPET_TOKENS = 16;
 
+// Filtros de la búsqueda léxica, en el orden de ?1 a ?4: consulta FTS, source, prefijo de URL e idioma.
+const LEXICAL_WHERE = `chunks_fts MATCH ?1
+       AND (?2 IS NULL OR json_extract(d.metadata, '$.source') = ?2)
+       AND (?3 IS NULL OR d.url LIKE ?3 ESCAPE '\\')
+       AND (?4 IS NULL OR d.language = ?4)`;
+
+interface LexicalRow {
+  chunk_id: string;
+  document_id: string;
+  ordinal: number;
+  heading: string;
+  url: string;
+  title: string;
+  language: string;
+  snippet: string;
+  rank: number;
+}
+
 /**
  * POST /v1/search/lexical: búsqueda de texto con FTS5 y ranking BM25 sobre los fragmentos.
  *
- * Body: {query, limit?, offset?, source?, url_prefix?}
+ * Body: {query, limit?, offset?, source?, url_prefix?, language?}
  * - query: palabras (todas deben aparecer) y frases entre comillas ("caché del navegador").
  *   Los caracteres de sintaxis de FTS5 se tratan como texto, así que una consulta nunca falla por sintaxis.
  * - source: "html" o "markdown", según el documento. url_prefix: solo documentos cuya URL empieza así.
@@ -347,49 +451,40 @@ async function searchLexical(req: Request, env: Env): Promise<Response> {
   const prefix = body.url_prefix === undefined || body.url_prefix === null ? null : optionalURLPrefix(body.url_prefix);
   const likePattern = prefix === null ? null : `${prefix.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
   const language = body.language === undefined || body.language === null ? null : optionalLanguage(body.language);
-
-  const where = `chunks_fts MATCH ?1
-       AND (?2 IS NULL OR json_extract(d.metadata, '$.source') = ?2)
-       AND (?3 IS NULL OR d.url LIKE ?3 ESCAPE '\\')
-       AND (?4 IS NULL OR d.language = ?4)`;
-  const filters = [match, source, likePattern, language];
+  const filters: LexicalFilters = [match, source, likePattern, language || null];
 
   const total = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM chunks_fts JOIN chunks c ON c.rowid = chunks_fts.rowid
-       JOIN documents d ON d.id = c.document_id WHERE ${where}`,
+       JOIN documents d ON d.id = c.document_id WHERE ${LEXICAL_WHERE}`,
   )
     .bind(...filters)
     .first<{ n: number }>();
 
+  const rows = await lexicalRows(env, filters, limit, offset);
+  return json({
+    results: rows.map(({ rank, ...hit }) => ({ ...hit, score: -rank })), // bm25 es negativo: más alto, mejor
+    total: total?.n ?? 0,
+    limit,
+    offset,
+  });
+}
+
+type LexicalFilters = [string, string | null, string | null, string | null];
+
+async function lexicalRows(env: Env, filters: LexicalFilters, limit: number, offset: number): Promise<LexicalRow[]> {
   const { results } = await env.DB.prepare(
     `SELECT c.id AS chunk_id, c.document_id, c.ordinal, c.heading, d.url, d.title, d.language,
             snippet(chunks_fts, 1, '<mark>', '</mark>', '…', ${SNIPPET_TOKENS}) AS snippet,
             bm25(chunks_fts) AS rank
        FROM chunks_fts JOIN chunks c ON c.rowid = chunks_fts.rowid
        JOIN documents d ON d.id = c.document_id
-      WHERE ${where}
+      WHERE ${LEXICAL_WHERE}
       ORDER BY rank, c.document_id, c.ordinal
       LIMIT ?5 OFFSET ?6`,
   )
     .bind(...filters, limit, offset)
-    .all<{
-      chunk_id: string;
-      document_id: string;
-      ordinal: number;
-      heading: string;
-      url: string;
-      title: string;
-      language: string;
-      snippet: string;
-      rank: number;
-    }>();
-
-  return json({
-    results: results.map(({ rank, ...hit }) => ({ ...hit, score: -rank })), // bm25 es negativo: más alto, mejor
-    total: total?.n ?? 0,
-    limit,
-    offset,
-  });
+    .all<LexicalRow>();
+  return results;
 }
 
 /**
@@ -435,9 +530,23 @@ function optionalURLPrefix(v: unknown): string {
   return v;
 }
 
+/** Un resultado de búsqueda a nivel de fragmento. Si el vector es del documento completo, chunk_id es "". */
+interface Hit {
+  key: string; // identidad para fusionar: el id del fragmento, o el del documento
+  document_id: string;
+  chunk_id: string;
+  ordinal: number;
+  heading: string;
+  url: string;
+  title: string;
+  language: string;
+  snippet: string;
+}
+
 /**
  * POST /v1/search: búsqueda semántica. Body: {query, limit?, language?}. La consulta se vectoriza con el mismo modelo.
- * Con language, solo devuelve documentos de ese idioma; puede devolver menos de limit si hay pocos.
+ * Devuelve fragmentos (o documentos sin fragmentos) en orden de similitud. Con language, solo de ese idioma;
+ * puede devolver menos de limit si hay pocos.
  */
 async function search(req: Request, env: Env): Promise<Response> {
   const body = await readJSON(req);
@@ -449,31 +558,217 @@ async function search(req: Request, env: Env): Promise<Response> {
   const language = optionalLanguage(body.language);
   const [vector] = await embedMany(env, [query]);
 
-  const matches = await env.VECTORS.query(vector, { topK: language ? LANGUAGE_FILTER_TOP_K : limit });
-  if (matches.matches.length === 0) {
-    return json({ results: [] });
+  const hits = await semanticHits(env, vector, language ? LANGUAGE_FILTER_TOP_K : limit, language);
+  return json({ results: hits.slice(0, limit).map(toResult) });
+}
+
+/**
+ * POST /v1/search/hybrid: combina la búsqueda léxica (BM25) y la semántica (vectores) con
+ * Reciprocal Rank Fusion: cada resultado suma 1 / (RRF_K + posición) en cada lista donde aparece.
+ *
+ * Body: {query, limit?, language?}.
+ * - score: la suma normalizada entre 0 y 1; 1 solo si es primero en ambas listas.
+ * - Desempate: mejor posición léxica, luego mejor posición semántica, luego id del fragmento (orden fijo).
+ * - snippet: el destacado léxico si el fragmento salió en la búsqueda léxica; si no, el texto del fragmento.
+ * - sources: "lexical", "semantic" o ambas, según en qué listas apareció.
+ */
+async function searchHybrid(req: Request, env: Env): Promise<Response> {
+  const body = await readJSON(req);
+  const raw = requireString(body.query, "query", MAX_LEXICAL_QUERY);
+  const match = toFTSQuery(raw);
+  const limit = optionalInt(body.limit, "limit", DEFAULT_SEARCH_LIMIT, 1, MAX_SEARCH_LIMIT);
+  const language = optionalLanguage(body.language);
+  const plain = raw.replace(/"/g, " ").trim();
+  if (plain === "") {
+    throw new HttpError(400, "query no puede estar vacía");
   }
+
+  const [vector] = await embedMany(env, [plain]);
+  const [lexRows, semantic] = await Promise.all([
+    lexicalRows(env, [match, null, null, language || null], HYBRID_CANDIDATES, 0),
+    semanticHits(env, vector, HYBRID_CANDIDATES, language),
+  ]);
+  const lexical = lexRows.map((r) => ({
+    key: r.chunk_id,
+    document_id: r.document_id,
+    chunk_id: r.chunk_id,
+    ordinal: r.ordinal,
+    heading: r.heading,
+    url: r.url,
+    title: r.title,
+    language: r.language,
+    snippet: r.snippet,
+  }));
+  return json({ results: fuseHits(lexical, semantic).slice(0, limit) });
+}
+
+/** Fusiona dos listas ordenadas con Reciprocal Rank Fusion y devuelve los resultados con score normalizado. */
+export function fuseHits(
+  lexical: Hit[],
+  semantic: Hit[],
+): (ReturnType<typeof toResult> & { sources: string[] })[] {
+  const entries = new Map<string, { hit: Hit; score: number; lex: number; sem: number }>();
+  const add = (list: Hit[], source: "lexical" | "semantic") => {
+    list.forEach((hit, position) => {
+      const e = entries.get(hit.key) ?? { hit, score: 0, lex: Infinity, sem: Infinity };
+      e.score += 1 / (RRF_K + position + 1);
+      if (source === "lexical") {
+        e.lex = position;
+        e.hit = hit; // el registro léxico trae el destacado
+      } else {
+        e.sem = position;
+        if (e.lex === Infinity) e.hit = hit;
+      }
+      entries.set(hit.key, e);
+    });
+  };
+  add(lexical, "lexical");
+  add(semantic, "semantic");
+
+  const maxScore = 2 / (RRF_K + 1); // primero en las dos listas
+  return [...entries.values()]
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.lex - b.lex ||
+        a.sem - b.sem ||
+        (a.hit.key < b.hit.key ? -1 : a.hit.key > b.hit.key ? 1 : 0),
+    )
+    .map((e) => ({
+      ...toResult({ ...e.hit, score: e.score / maxScore }),
+      sources: [e.lex !== Infinity ? "lexical" : "", e.sem !== Infinity ? "semantic" : ""].filter((s) => s !== ""),
+    }));
+}
+
+function toResult(h: Hit & { score: number }) {
+  return {
+    id: h.document_id,
+    chunk_id: h.chunk_id,
+    ordinal: h.ordinal,
+    heading: h.heading,
+    url: h.url,
+    title: h.title,
+    language: h.language,
+    snippet: h.snippet,
+    score: h.score,
+  };
+}
+
+/**
+ * Consulta Vectorize y resuelve cada vector a su fila en D1 en el mismo orden. Un vector cuya fila ya
+ * no existe se descarta. Con language, solo devuelve resultados de ese idioma.
+ */
+async function semanticHits(env: Env, vector: number[], topK: number, language: string): Promise<(Hit & { score: number })[]> {
+  const matches = await env.VECTORS.query(vector, { topK });
+  if (matches.matches.length === 0) return [];
 
   const ids = matches.matches.map((m) => m.id);
   const placeholders = ids.map(() => "?").join(", ");
-  const { results: rows } = await env.DB.prepare(
-    `SELECT id, url, title, language, substr(content, 1, ${SNIPPET_CHARS}) AS snippet
+  const { results: chunkRows } = await env.DB.prepare(
+    `SELECT c.id AS chunk_id, c.document_id, c.ordinal, c.heading, d.url, d.title, d.language,
+            substr(c.text, 1, ${SNIPPET_CHARS}) AS snippet
+       FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id IN (${placeholders})`,
+  )
+    .bind(...ids)
+    .all<Omit<Hit, "key">>();
+  const { results: docRows } = await env.DB.prepare(
+    `SELECT id AS document_id, url, title, language, substr(content, 1, ${SNIPPET_CHARS}) AS snippet
        FROM documents WHERE id IN (${placeholders})`,
   )
     .bind(...ids)
-    .all<{ id: string; url: string; title: string; language: string; snippet: string }>();
+    .all<{ document_id: string; url: string; title: string; language: string; snippet: string }>();
 
-  // Mantiene el orden de relevancia que devolvió Vectorize y aplica el filtro de idioma.
-  const byId = new Map(rows.map((r) => [r.id, r]));
-  const results = matches.matches.flatMap((m) => {
-    const row = byId.get(m.id);
+  const byChunk = new Map(chunkRows.map((r) => [r.chunk_id, r]));
+  const byDoc = new Map(docRows.map((r) => [r.document_id, r]));
+  return matches.matches.flatMap((m) => {
+    const c = byChunk.get(m.id);
+    const d = c ? undefined : byDoc.get(m.id);
+    const row = c ?? (d ? { ...d, chunk_id: "", ordinal: -1, heading: "" } : undefined);
     if (!row || (language && row.language !== language)) return [];
-    return [{ ...row, score: m.score }];
-  }).slice(0, limit);
-  return json({ results });
+    return [{ ...row, key: row.chunk_id || row.document_id, score: m.score }];
+  });
 }
 
-// ---------- Embeddings ----------
+// ---------- Vectores ----------
+
+interface StoredChunk extends ChunkRow {
+  embedding_model: string;
+}
+
+/** Algo que se vectoriza: un fragmento, o el documento completo si no tiene fragmentos. */
+interface VectorUnit {
+  vectorId: string; // id en Vectorize
+  chunkId: string; // "" si el vector es del documento completo
+  ordinal: number;
+  text: string; // lo que se vectoriza: título y fragmento, o título y contenido
+}
+
+/**
+ * Unidades a vectorizar. Con fragmentos, cada fragmento tiene su vector (con el título como contexto).
+ * Sin fragmentos, el documento completo tiene un vector cuyo id es el del documento.
+ */
+function vectorUnits(
+  doc: { id: string; title: string; content: string },
+  chunks: ChunkRow[] | null,
+): VectorUnit[] {
+  if (chunks && chunks.length > 0) {
+    return chunks.map((c) => ({
+      vectorId: c.id,
+      chunkId: c.id,
+      ordinal: c.ordinal,
+      text: [doc.title, c.heading, c.text].filter((s) => s !== "").join("\n"),
+    }));
+  }
+  return [{ vectorId: doc.id, chunkId: "", ordinal: -1, text: `${doc.title}\n${doc.content}` }];
+}
+
+async function storedChunksMap(env: Env, docId: string): Promise<Map<string, StoredChunk>> {
+  const { results } = await env.DB.prepare(
+    `SELECT id, ordinal, heading, text, hash, embedding_model FROM chunks WHERE document_id = ?`,
+  )
+    .bind(docId)
+    .all<StoredChunk>();
+  return new Map(results.map((c) => [c.id, c]));
+}
+
+/** Vectores de las unidades indicadas, en lotes de EMBED_BATCH. Indexados por id de vector. */
+async function embedUnits(env: Env, units: VectorUnit[]): Promise<Map<string, number[]>> {
+  const out = new Map<string, number[]>();
+  for (let i = 0; i < units.length; i += EMBED_BATCH) {
+    const group = units.slice(i, i + EMBED_BATCH);
+    const vectors = await embedMany(
+      env,
+      group.map((u) => u.text),
+    );
+    group.forEach((u, j) => out.set(u.vectorId, vectors[j]));
+  }
+  return out;
+}
+
+async function upsertVectors(
+  env: Env,
+  docId: string,
+  url: string,
+  language: string,
+  units: VectorUnit[],
+  vectors: Map<string, number[]>,
+): Promise<void> {
+  const records = units.map((u) => ({
+    id: u.vectorId,
+    values: vectors.get(u.vectorId) as number[],
+    metadata: { document_id: docId, chunk_id: u.chunkId, ordinal: u.ordinal, url, language, model: EMBEDDING_MODEL },
+  }));
+  for (let i = 0; i < records.length; i += VECTOR_BATCH) {
+    await env.VECTORS.upsert(records.slice(i, i + VECTOR_BATCH));
+  }
+}
+
+async function deleteVectors(env: Env, ids: string[]): Promise<void> {
+  const unique = [...new Set(ids)];
+  for (let i = 0; i < unique.length; i += VECTOR_DELETE_BATCH) {
+    await env.VECTORS.deleteByIds(unique.slice(i, i + VECTOR_DELETE_BATCH));
+  }
+}
 
 /** Vectores de varios textos con el modelo fijo. Cada vector debe tener EMBEDDING_DIMENSIONS valores. */
 async function embedMany(env: Env, texts: string[]): Promise<number[][]> {

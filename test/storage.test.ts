@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it, beforeEach } from "vitest";
-import worker from "../src/index";
+import worker, { fuseHits } from "../src/index";
 
 const TOKEN = "token-de-prueba";
 const HASH = (c: string) => c.repeat(64).slice(0, 64); // 64 caracteres hexadecimales válidos
@@ -205,7 +205,7 @@ describe("documentos y fragmentos", () => {
     expect(borrado.status).toBe(204);
     expect((await call("GET", `/v1/documents/${id}`)).status).toBe(404);
     expect((await call("GET", `/v1/documents/${id}/chunks`)).status).toBe(404);
-    expect(vectorCalls.deleted).toEqual([[id]]);
+    expect(vectorCalls.deleted.at(-1)).toEqual([id, fragmentos(["borrable palabra"])[0].id]);
 
     const fts = await env.DB.prepare(`SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?`).bind("borrable").all();
     expect(fts.results).toHaveLength(0);
@@ -232,12 +232,27 @@ describe("embeddings generados por el servicio", () => {
     const doc = (await (await call("GET", `/v1/documents/${body.id}`)).json()) as { embedding_model: string };
     expect(doc.embedding_model).toBe(MODELO);
     expect(vectorCalls.upsert[0][0].values).toHaveLength(1024);
-    expect(vectorCalls.upsert[0][0].metadata).toEqual({ url: docBase.url, model: MODELO });
+    const fragmento = fragmentos(["uno"])[0].id;
+    expect(vectorCalls.upsert[0][0].id).toBe(fragmento);
+    expect(vectorCalls.upsert[0][0].metadata).toEqual({
+      document_id: body.id,
+      chunk_id: fragmento,
+      ordinal: 0,
+      url: docBase.url,
+      language: "",
+      model: MODELO,
+    });
   });
 
-  it("el texto que se vectoriza es título y contenido", async () => {
-    await call("PUT", "/v1/documents", { ...docBase, title: "Título", content: "Cuerpo", chunks: fragmentos(["x"]) });
+  it("cada fragmento se vectoriza con el título y su encabezado como contexto", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, title: "Título", content: "Cuerpo", chunks: fragmentos(["x"], "Sección") });
+    expect(aiCalls[0]).toEqual(["Título\nSección\nx"]);
+  });
+
+  it("sin fragmentos, el documento completo tiene un solo vector con su título y contenido", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, title: "Título", content: "Cuerpo" });
     expect(aiCalls[0]).toEqual(["Título\nCuerpo"]);
+    expect(vectorCalls.upsert[0][0].id).toBe(await urlId(docBase.url));
   });
 
   it("si el modelo devuelve otra dimensión, no se escribe nada", async () => {
@@ -502,5 +517,101 @@ describe("idioma del documento", () => {
     proximos = [];
     await call("POST", "/v1/search", { query: "consulta", limit: 3 });
     expect(vectorCalls.queries.at(-1)?.topK).toBe(3);
+  });
+});
+
+// ---------- Vectores por fragmento y búsqueda híbrida (fase 6) ----------
+
+/** Fragmentos con id por posición, como los calcula Atlas: el mismo lugar conserva el id aunque cambie el texto. */
+function porPosicion(textos: string[]): { id: string; ordinal: number; heading: string; text: string; hash: string }[] {
+  return textos.map((text, ordinal) => ({ id: sha(`pos|${ordinal}`), ordinal, heading: "", text, hash: sha(text) }));
+}
+
+describe("vectores por fragmento (fase 6)", () => {
+  it("solo vectoriza los fragmentos nuevos o cambiados", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, chunks: porPosicion(["a", "b", "c"]) });
+    expect(aiCalls.at(-1)).toEqual(["Guía\na", "Guía\nb", "Guía\nc"]);
+
+    const res = await call("PUT", "/v1/documents", { ...docBase, version: 2, content_hash: HASH("b"), chunks: porPosicion(["a", "B", "c"]) });
+    expect(res.status).toBe(200);
+    expect(aiCalls.at(-1)).toEqual(["Guía\nB"]);
+    expect(vectorCalls.upsert.at(-1)?.map((v: { id: string }) => v.id)).toEqual([sha("pos|1")]);
+  });
+
+  it("al quitar fragmentos borra sus vectores; los que quedan se conservan", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, chunks: porPosicion(["a", "b", "c"]) });
+    vectorCalls.deleted.length = 0;
+    await call("PUT", "/v1/documents", { ...docBase, version: 2, content_hash: HASH("b"), chunks: porPosicion(["a"]) });
+    const borrados = vectorCalls.deleted.flat();
+    expect(borrados).toEqual(expect.arrayContaining([sha("pos|1"), sha("pos|2")]));
+    expect(borrados).not.toContain(sha("pos|0"));
+  });
+
+  it("si Vectorize falla, el documento queda pendiente y reindex lo completa", async () => {
+    vectorizeCae = true;
+    const res = await call("PUT", "/v1/documents", { ...docBase, chunks: porPosicion(["a", "b"]) });
+    expect(res.status).toBe(500);
+
+    const pendientes = (await (await call("GET", "/v1/index/pending")).json()) as { documents: { url: string }[] };
+    expect(pendientes.documents.map((d) => d.url)).toEqual([docBase.url]);
+
+    vectorizeCae = false;
+    aiCalls.length = 0;
+    const re = (await (await call("POST", "/v1/index/reindex", {})).json()) as { processed: number; remaining: number };
+    expect(re).toMatchObject({ processed: 1, remaining: 0 });
+    expect(aiCalls.flat()).toHaveLength(2);
+    const sinConfirmar = await env.DB.prepare(`SELECT COUNT(*) AS n FROM chunks WHERE embedding_model <> ?`).bind(MODELO).first<{ n: number }>();
+    expect(sinConfirmar?.n).toBe(0);
+  });
+
+  it("reindex del mismo modelo solo vectoriza los fragmentos sin vector confirmado", async () => {
+    const put = (await (await call("PUT", "/v1/documents", { ...docBase, chunks: porPosicion(["a", "b"]) })).json()) as { id: string };
+    await env.DB.exec(`UPDATE chunks SET embedding_model = '' WHERE ordinal = 1; UPDATE documents SET index_state = 'pending' WHERE id = '${put.id}'`);
+    aiCalls.length = 0;
+    await call("POST", "/v1/index/reindex", {});
+    expect(aiCalls).toEqual([["Guía\nb"]]);
+  });
+
+  it("la búsqueda semántica devuelve el fragmento que coincide con su id", async () => {
+    const id = ((await (await call("PUT", "/v1/documents", { ...docBase, chunks: porPosicion(["uno", "dos"]) })).json()) as { id: string }).id;
+    proximos = [{ id: sha("pos|1"), score: 0.8 }];
+    const res = (await (await call("POST", "/v1/search", { query: "dos", limit: 3 })).json()) as { results: { id: string; chunk_id: string; ordinal: number }[] };
+    expect(res.results).toEqual([expect.objectContaining({ id, chunk_id: sha("pos|1"), ordinal: 1 })]);
+  });
+
+  it("la búsqueda híbrida combina léxico y semántico; el resultado en ambas listas gana", async () => {
+    const u1 = "https://h.org/1";
+    const u2 = "https://h.org/2";
+    await guardar(u1, ["manzana roja"]);
+    await guardar(u2, ["pera verde"]);
+    proximos = [
+      { id: fragmentos(["pera verde"], "", u2)[0].id, score: 0.9 },
+      { id: fragmentos(["manzana roja"], "", u1)[0].id, score: 0.5 },
+    ];
+    const res = await call("POST", "/v1/search/hybrid", { query: "manzana", limit: 5 });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { results: { url: string; score: number; sources: string[] }[] };
+    expect(body.results.map((r) => r.url)).toEqual([u1, u2]);
+    expect(body.results[0].sources).toEqual(["lexical", "semantic"]);
+    // 1/61 + 1/62 sobre el máximo 2/61: primero en léxico y segundo en semántico.
+    expect(body.results[0].score).toBeCloseTo((1 / 61 + 1 / 62) / (2 / 61), 6);
+    expect(body.results[1].sources).toEqual(["semantic"]);
+    expect(body.results[1].score).toBeLessThan(1);
+  });
+
+  it("la búsqueda híbrida valida la consulta", async () => {
+    expect((await call("POST", "/v1/search/hybrid", { query: "   " })).status).toBe(400);
+    expect((await call("POST", "/v1/search/hybrid", { query: "x", language: "??" })).status).toBe(400);
+  });
+
+  it("fusión: empates en el mismo puntaje se desempatan por posición léxica, luego semántica, luego id", () => {
+    const h = (key: string) => ({ key, document_id: key, chunk_id: key, ordinal: 0, heading: "", url: "", title: "", language: "", snippet: "" });
+    // "a" solo en léxico (posición 0) y "b" solo en semántico (posición 0): mismo puntaje, gana "a".
+    const mezcla = fuseHits([h("a")], [h("b")]);
+    expect(mezcla.map((r) => r.chunk_id)).toEqual(["a", "b"]);
+    expect(mezcla[0].sources).toEqual(["lexical"]);
+    // Sin listas que se solapen, el orden es determinista por id.
+    expect(fuseHits([], [h("z"), h("m")]).map((r) => r.chunk_id)).toEqual(["z", "m"]);
+    expect(fuseHits([h("x")], [h("x")])[0].score).toBe(1);
   });
 });

@@ -46,8 +46,9 @@ Todas las rutas `/v1/*` exigen `Authorization: Bearer <STORAGE_TOKEN>`. `GET /he
 | `DELETE` | `/v1/documents/{id}` | Borra el documento, sus fragmentos, su índice FTS y su vector. 404 si no existe. |
 | `GET` | `/v1/index/pending?limit=N` | Documentos cuyo vector no está confirmado en Vectorize (`index_state` = `pending`). `limit` de 1 a 500, por defecto 100. |
 | `POST` | `/v1/search/lexical` | Búsqueda de texto con FTS5 y ranking BM25. Body: `{"query", "limit"?, "offset"?, "source"?, "url_prefix"?, "language"?}`. Devuelve `{results, total, limit, offset}`; cada resultado tiene `chunk_id`, `document_id`, `url`, `title`, `heading`, `ordinal`, `snippet` (con `<mark>`) y `score` (mayor es mejor). |
-| `POST` | `/v1/search` | Búsqueda semántica. Body: `{"query", "limit"?}` (1 a 50, por defecto 10). La consulta se vectoriza con el mismo modelo que los documentos. |
-| `POST` | `/v1/index/reindex` | Vuelve a generar el vector de los documentos cuyo `embedding_model` no es el actual. Body opcional `{"limit"?}` (1 a 100, por defecto 50). Devuelve `{model, dimensions, processed, remaining}`; repetirlo hasta `remaining: 0`. |
+| `POST` | `/v1/search` | Búsqueda semántica. Body: `{"query", "limit"?, "language"?}` (1 a 50, por defecto 10). La consulta se vectoriza con el mismo modelo que los fragmentos. Cada resultado tiene `id` (documento), `chunk_id` (vacío si el vector es del documento completo), `ordinal`, `heading`, `snippet`, `score` (similitud coseno). |
+| `POST` | `/v1/search/hybrid` | Búsqueda híbrida: combina la léxica y la semántica con Reciprocal Rank Fusion (k = 60). Body: `{"query", "limit"?, "language"?}`. `score` va de 0 a 1 (1 solo si es primero en ambas listas). Empates: mejor posición léxica, luego semántica, luego `chunk_id`. `sources` indica en qué listas apareció (`lexical`, `semantic`). El `snippet` es el destacado léxico si lo hay. |
+| `POST` | `/v1/index/reindex` | Completa los vectores pendientes y recalcula los de otro modelo, leyendo D1. Un documento con otro modelo se vectoriza entero; uno solo pendiente, solo sus fragmentos sin vector confirmado. Body opcional `{"limit"?}` (1 a 100, por defecto 50). Devuelve `{model, dimensions, processed, remaining}`; repetirlo hasta `remaining: 0`. |
 
 Ejemplo:
 
@@ -72,6 +73,7 @@ Reglas de escritura:
 | `0003_modelo_embedding.sql` | Columna `embedding_model` en `documents`. |
 | `0004_estado_indexacion.sql` | Columnas `index_state` (`pending` o `indexed`) e `indexed_at`. Los documentos que ya existían quedan `indexed`. |
 | `0005_idioma.sql` | Columna `language` y su índice. Rellena los documentos existentes desde `metadata.language`. |
+| `0006_vectores_por_fragmento.sql` | Columna `chunks.embedding_model`: el modelo cuyo vector de fragmento está confirmado en Vectorize (vacío = falta vectorizarlo). Tras aplicarla, `reindex` vectoriza los fragmentos existentes. |
 | `0002_fragmentos_fts.sql` | Columnas `version`, `content_hash`, `duplicate_of`, `chunk_count`; tabla `chunks` (índice `chunks_document`, único por documento y posición); tabla virtual FTS5 `chunks_fts` (contenido externo sobre `chunks`, tokenizador `unicode61 remove_diacritics 2`) y los triggers que la mantienen sincronizada. |
 
 ## Notas
@@ -84,3 +86,13 @@ Reglas de escritura:
 - La búsqueda léxica tokeniza con `unicode61` (sin acentos) y ordena por BM25. Las palabras se combinan con AND; las frases van entre comillas. La consulta se construye citando cada término, así que los operadores de FTS5 (`OR`, `NEAR`, `*`, comillas sin cerrar) se buscan como texto y nunca fallan.
 - `source` filtra por el formato del documento (`html` o `markdown`) y `url_prefix` por el inicio de la URL.
 - `language` filtra por idioma en la búsqueda léxica (filtro SQL) y en la semántica. La semántica consulta 50 vecinos y filtra después, así que puede devolver menos resultados que `limit`. Vectorize no filtra por metadatos sin un índice de metadatos, que no está creado.
+
+## Vectores
+
+- Cada fragmento tiene su vector, con id = id del fragmento (estable por posición, lo calcula Atlas). Se vectoriza con el título y el encabezado como contexto.
+- Un documento sin fragmentos tiene un solo vector, con id = id del documento.
+- Un `PUT` solo vectoriza los fragmentos nuevos o cambiados; los que siguen igual conservan su vector. Los vectores de fragmentos que ya no existen se borran.
+- Los vectores llevan en metadatos `document_id`, `chunk_id`, `ordinal`, `url`, `language` y `model`.
+- D1 es la fuente de verdad: un vector cuya fila no existe en D1 nunca se devuelve. Borrar un documento borra todos sus vectores.
+- Si Vectorize falla después de escribir en D1, el documento queda `pending`. Un nuevo `PUT` o `reindex` lo completa; los ids son deterministas, así que reintentar no duplica nada.
+
