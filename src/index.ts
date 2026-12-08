@@ -291,11 +291,12 @@ async function reindex(req: Request, env: Env): Promise<Response> {
   const limit = optionalInt(body.limit, "limit", 50, 1, MAX_REINDEX_BATCH);
 
   const { results } = await env.DB.prepare(
-    `SELECT id, embedding_model FROM documents
+    `SELECT id, embedding_model FROM documents d
       WHERE embedding_model <> ? OR index_state <> 'indexed'
+         OR EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id AND c.embedding_model <> ?)
       ORDER BY updated_at LIMIT ?`,
   )
-    .bind(EMBEDDING_MODEL, limit)
+    .bind(EMBEDDING_MODEL, EMBEDDING_MODEL, limit)
     .all<{ id: string; embedding_model: string }>();
 
   let processed = 0;
@@ -305,9 +306,11 @@ async function reindex(req: Request, env: Env): Promise<Response> {
   }
 
   const remaining = await env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM documents WHERE embedding_model <> ? OR index_state <> 'indexed'`,
+    `SELECT COUNT(*) AS n FROM documents d
+      WHERE embedding_model <> ? OR index_state <> 'indexed'
+         OR EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id AND c.embedding_model <> ?)`,
   )
-    .bind(EMBEDDING_MODEL)
+    .bind(EMBEDDING_MODEL, EMBEDDING_MODEL)
     .first<{ n: number }>();
   return json({ model: EMBEDDING_MODEL, dimensions: EMBEDDING_DIMENSIONS, processed, remaining: remaining?.n ?? 0 });
 }

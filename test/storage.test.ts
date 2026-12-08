@@ -572,6 +572,15 @@ describe("vectores por fragmento (fase 6)", () => {
     expect(aiCalls).toEqual([["Guía\nb"]]);
   });
 
+  it("reindex encuentra fragmentos sin vector aunque el documento esté indexado", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, chunks: porPosicion(["a", "b"]) });
+    await env.DB.exec(`UPDATE chunks SET embedding_model = '' WHERE ordinal = 0`);
+    aiCalls.length = 0;
+    const res = (await (await call("POST", "/v1/index/reindex", {})).json()) as { processed: number; remaining: number };
+    expect(res).toMatchObject({ processed: 1, remaining: 0 });
+    expect(aiCalls).toEqual([["Guía\na"]]);
+  });
+
   it("la búsqueda semántica devuelve el fragmento que coincide con su id", async () => {
     const id = ((await (await call("PUT", "/v1/documents", { ...docBase, chunks: porPosicion(["uno", "dos"]) })).json()) as { id: string }).id;
     proximos = [{ id: sha("pos|1"), score: 0.8 }];
