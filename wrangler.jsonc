@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "atlas-storage",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "observability": { "enabled": true },
+  // D1: documentos (texto y metadatos). El database_id lo asigna `wrangler d1 create`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "atlas-storage",
+      "database_id": "92c5b40e-60a9-4d21-af58-aea1a86078a6",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Vectorize: vectores de 1024 dimensiones (bge-m3), métrica coseno. El índice anterior de 768
+  // dimensiones (atlas-documents) ya no se usa; se borra cuando la búsqueda nueva esté verificada.
+  "vectorize": [{ "binding": "VECTORS", "index_name": "atlas-documents-m3" }],
+  // Workers AI: genera los vectores de documentos y consultas con el modelo fijo @cf/baai/bge-m3.
+  "ai": { "binding": "AI" }
+}

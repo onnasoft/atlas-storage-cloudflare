@@ -1,0 +1,440 @@
+import { env } from "cloudflare:test";
+import { describe, expect, it, beforeEach } from "vitest";
+import worker from "../src/index";
+
+const TOKEN = "token-de-prueba";
+const HASH = (c: string) => c.repeat(64).slice(0, 64); // 64 caracteres hexadecimales válidos
+
+// Doble de Vectorize: registra lo que se le pide y devuelve resultados fijos en las búsquedas.
+const vectorCalls: { upsert: any[]; deleted: string[][]; queries: { vector: number[]; topK: number }[] } = {
+  upsert: [],
+  deleted: [],
+  queries: [],
+};
+let proximos: { id: string; score: number }[] = [];
+let vectorizeCae = false; // simula un fallo de Vectorize después de escribir en D1
+const fakeVectors = {
+  upsert: async (v: any[]) => {
+    if (vectorizeCae) throw new Error("Vectorize no disponible");
+    vectorCalls.upsert.push(v);
+    return { count: v.length };
+  },
+  deleteByIds: async (ids: string[]) => {
+    vectorCalls.deleted.push(ids);
+    return { count: ids.length };
+  },
+  query: async (vector: number[], opts: { topK: number }) => {
+    vectorCalls.queries.push({ vector, topK: opts.topK });
+    return { matches: proximos };
+  },
+} as unknown as VectorizeIndex;
+
+// Doble de Workers AI: vector determinista de 1024 dimensiones por texto. Registra las llamadas.
+const aiCalls: string[][] = [];
+let dimensionesAI = 1024;
+const fakeAI = {
+  run: async (_model: string, input: { text: string[] }) => {
+    aiCalls.push(input.text);
+    return {
+      data: input.text.map((t) => Array.from({ length: dimensionesAI }, (_, i) => ((i + t.length) % 7) / 7)),
+    };
+  },
+} as unknown as Ai;
+
+const testEnv = () => ({ ...env, AI: fakeAI, VECTORS: fakeVectors, STORAGE_TOKEN: TOKEN });
+
+const MODELO = "@cf/baai/bge-m3";
+
+async function call(method: string, path: string, body?: unknown, token = TOKEN): Promise<Response> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  return worker.fetch(
+    new Request(`https://storage.test${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+    testEnv(),
+  );
+}
+
+/** Fragmentos como los produce Atlas: ordinal consecutivo y id derivado del documento y la posición. */
+function fragmentos(textos: string[], heading = "", docKey = ""): { id: string; ordinal: number; heading: string; text: string; hash: string }[] {
+  return textos.map((text, ordinal) => ({
+    id: sha(`${docKey}|${text}#${ordinal}`),
+    ordinal,
+    heading,
+    text,
+    hash: sha(text),
+  }));
+}
+
+/** SHA-256 hexadecimal de la URL, igual que el identificador de documento del Worker. */
+async function urlId(url: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sha(s: string): string {
+  // Solo para pruebas: un hash estable de 64 caracteres hexadecimales.
+  let h = 0x811c9dc5;
+  let out = "";
+  for (let round = 0; round < 8; round++) {
+    for (const ch of s + round) {
+      h ^= ch.charCodeAt(0);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    out += h.toString(16).padStart(8, "0");
+  }
+  return out;
+}
+
+const docBase = {
+  url: "https://docs.example.com/guia",
+  title: "Guía",
+  content: "Texto completo de la guía.",
+  metadata: { source: "html" },
+  content_hash: HASH("a"),
+};
+
+beforeEach(async () => {
+  vectorCalls.upsert.length = 0;
+  vectorCalls.deleted.length = 0;
+  vectorCalls.queries.length = 0;
+  proximos = [];
+  vectorizeCae = false;
+  aiCalls.length = 0;
+  dimensionesAI = 1024;
+  await env.DB.exec("DELETE FROM chunks; DELETE FROM documents;");
+});
+
+describe("autenticación y rutas", () => {
+  it("rechaza peticiones sin token válido", async () => {
+    const res = await call("GET", "/v1/documents/" + HASH("b"), undefined, "otro");
+    expect(res.status).toBe(401);
+  });
+
+  it("health no requiere token", async () => {
+    const res = await worker.fetch(new Request("https://storage.test/health"), testEnv());
+    expect(res.status).toBe(200);
+  });
+});
+
+describe("documentos y fragmentos", () => {
+  it("guarda el documento con su versión, hash y fragmentos en orden", async () => {
+    const chunks = fragmentos(["Primer párrafo.", "Segundo párrafo."], "Intro");
+    const put = await call("PUT", "/v1/documents", { ...docBase, version: 1, chunks });
+    expect(put.status).toBe(200);
+    const body = (await put.json()) as { id: string; version: number; chunk_count: number };
+    expect(body.version).toBe(1);
+    expect(body.chunk_count).toBe(2);
+
+    const doc = (await (await call("GET", `/v1/documents/${body.id}`)).json()) as Record<string, unknown>;
+    expect(doc).toMatchObject({ version: 1, content_hash: HASH("a"), duplicate_of: "", chunk_count: 2 });
+
+    const list = (await (await call("GET", `/v1/documents/${body.id}/chunks`)).json()) as {
+      chunks: { ordinal: number; text: string }[];
+    };
+    expect(list.chunks.map((c) => c.text)).toEqual(["Primer párrafo.", "Segundo párrafo."]);
+    expect(vectorCalls.upsert).toHaveLength(1);
+  });
+
+  it("reenviar el mismo documento es idempotente", async () => {
+    const payload = { ...docBase, chunks: fragmentos(["uno", "dos", "tres"]) };
+    const first = (await (await call("PUT", "/v1/documents", payload)).json()) as { id: string };
+    await call("PUT", "/v1/documents", payload);
+    await call("PUT", "/v1/documents", payload);
+
+    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM chunks WHERE document_id = ?").bind(first.id).first<{ n: number }>();
+    const docs = await env.DB.prepare("SELECT COUNT(*) AS n FROM documents").first<{ n: number }>();
+    expect(count?.n).toBe(3);
+    expect(docs?.n).toBe(1);
+  });
+
+  it("una versión nueva reemplaza los fragmentos y el índice FTS", async () => {
+    const v1 = { ...docBase, version: 1, chunks: fragmentos(["archivo antiguo con manzanas", "otra cosa"]) };
+    const id = ((await (await call("PUT", "/v1/documents", v1)).json()) as { id: string }).id;
+
+    const v2 = { ...docBase, version: 2, content_hash: HASH("b"), chunks: fragmentos(["contenido nuevo con peras"]) };
+    const res = await call("PUT", "/v1/documents", v2);
+    expect(res.status).toBe(200);
+
+    const chunks = (await (await call("GET", `/v1/documents/${id}/chunks`)).json()) as { chunks: { text: string }[] };
+    expect(chunks.chunks.map((c) => c.text)).toEqual(["contenido nuevo con peras"]);
+
+    const viejo = await env.DB.prepare(`SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?`).bind("manzanas").all();
+    const nuevo = await env.DB.prepare(`SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?`).bind("peras").all();
+    expect(viejo.results).toHaveLength(0);
+    expect(nuevo.results).toHaveLength(1);
+  });
+
+  it("rechaza una versión anterior a la guardada con 409", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, version: 3, chunks: fragmentos(["nuevo"]) });
+    const res = await call("PUT", "/v1/documents", { ...docBase, version: 2, content_hash: HASH("c"), chunks: fragmentos(["viejo"]) });
+    expect(res.status).toBe(409);
+  });
+
+  it("sin el campo chunks conserva los fragmentos existentes", async () => {
+    const id = ((await (await call("PUT", "/v1/documents", { ...docBase, chunks: fragmentos(["uno", "dos"]) })).json()) as { id: string }).id;
+    await call("PUT", "/v1/documents", { ...docBase, title: "Nuevo título", version: 2 });
+
+    const chunks = (await (await call("GET", `/v1/documents/${id}/chunks`)).json()) as { chunks: unknown[] };
+    expect(chunks.chunks).toHaveLength(2);
+    const doc = (await (await call("GET", `/v1/documents/${id}`)).json()) as { title: string; chunk_count: number };
+    expect(doc.title).toBe("Nuevo título");
+    expect(doc.chunk_count).toBe(2);
+  });
+
+  it("valida los fragmentos: orden, hashes y tamaño", async () => {
+    const saltado = fragmentos(["a", "b"]);
+    saltado[1].ordinal = 5;
+    expect((await call("PUT", "/v1/documents", { ...docBase, chunks: saltado })).status).toBe(400);
+
+    const idMalo = fragmentos(["a"]);
+    idMalo[0].id = "no-es-hash";
+    expect((await call("PUT", "/v1/documents", { ...docBase, chunks: idMalo })).status).toBe(400);
+
+    const vacio = fragmentos([""]);
+    expect((await call("PUT", "/v1/documents", { ...docBase, chunks: vacio })).status).toBe(400);
+  });
+
+  it("borra el documento, sus fragmentos, su índice FTS y su vector", async () => {
+    const id = ((await (await call("PUT", "/v1/documents", { ...docBase, chunks: fragmentos(["borrable palabra"]) })).json()) as { id: string }).id;
+
+    const borrado = await call("DELETE", `/v1/documents/${id}`);
+    expect(borrado.status).toBe(204);
+    expect((await call("GET", `/v1/documents/${id}`)).status).toBe(404);
+    expect((await call("GET", `/v1/documents/${id}/chunks`)).status).toBe(404);
+    expect(vectorCalls.deleted).toEqual([[id]]);
+
+    const fts = await env.DB.prepare(`SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?`).bind("borrable").all();
+    expect(fts.results).toHaveLength(0);
+
+    expect((await call("DELETE", `/v1/documents/${id}`)).status).toBe(404);
+  });
+});
+
+describe("índice FTS5", () => {
+  it("encuentra palabras sin importar acentos", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, chunks: fragmentos(["La caché del navegador"]) });
+    const res = await env.DB.prepare(`SELECT text FROM chunks WHERE rowid IN (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?)`)
+      .bind("cache")
+      .all<{ text: string }>();
+    expect(res.results.map((r) => r.text)).toEqual(["La caché del navegador"]);
+  });
+});
+
+describe("embeddings generados por el servicio", () => {
+  it("guarda el modelo que generó el vector y lo usa en Vectorize", async () => {
+    const put = await call("PUT", "/v1/documents", { ...docBase, chunks: fragmentos(["uno"]) });
+    const body = (await put.json()) as { id: string; embedding_model: string };
+    expect(body.embedding_model).toBe(MODELO);
+    const doc = (await (await call("GET", `/v1/documents/${body.id}`)).json()) as { embedding_model: string };
+    expect(doc.embedding_model).toBe(MODELO);
+    expect(vectorCalls.upsert[0][0].values).toHaveLength(1024);
+    expect(vectorCalls.upsert[0][0].metadata).toEqual({ url: docBase.url, model: MODELO });
+  });
+
+  it("el texto que se vectoriza es título y contenido", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, title: "Título", content: "Cuerpo", chunks: fragmentos(["x"]) });
+    expect(aiCalls[0]).toEqual(["Título\nCuerpo"]);
+  });
+
+  it("si el modelo devuelve otra dimensión, no se escribe nada", async () => {
+    dimensionesAI = 768;
+    const res = await call("PUT", "/v1/documents", { ...docBase, chunks: fragmentos(["x"]) });
+    expect(res.status).toBe(500);
+    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM documents").first<{ n: number }>();
+    expect(count?.n).toBe(0);
+  });
+
+  it("la búsqueda vectoriza la consulta y devuelve documentos en orden de relevancia", async () => {
+    const a = (await (await call("PUT", "/v1/documents", { ...docBase, url: "https://a.org/1", chunks: fragmentos(["a"]) })).json()) as { id: string };
+    const b = (await (await call("PUT", "/v1/documents", { ...docBase, url: "https://b.org/2", chunks: fragmentos(["b"]) })).json()) as { id: string };
+    proximos = [
+      { id: b.id, score: 0.9 },
+      { id: a.id, score: 0.5 },
+    ];
+
+    const res = await call("POST", "/v1/search", { query: "consulta de prueba", limit: 5 });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { results: { url: string; score: number }[] };
+    expect(body.results.map((r) => r.url)).toEqual(["https://b.org/2", "https://a.org/1"]);
+    expect(vectorCalls.queries[0].topK).toBe(5);
+    expect(vectorCalls.queries[0].vector).toHaveLength(1024);
+    expect(aiCalls.at(-1)).toEqual(["consulta de prueba"]);
+  });
+
+  it("la búsqueda valida la consulta", async () => {
+    expect((await call("POST", "/v1/search", { query: "   " })).status).toBe(400);
+    expect((await call("POST", "/v1/search", { limit: 3 })).status).toBe(400);
+  });
+
+  it("reindex vuelve a calcular los documentos con otro modelo y los marca indexados", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, url: "https://r.org/1", chunks: fragmentos(["uno"]) });
+    await call("PUT", "/v1/documents", { ...docBase, url: "https://r.org/2", chunks: fragmentos(["dos"]) });
+    await env.DB.exec("UPDATE documents SET embedding_model = 'bge-base-en-v1.5'");
+    vectorCalls.upsert.length = 0;
+
+    const primera = await call("POST", "/v1/index/reindex", { limit: 1 });
+    expect(primera.status).toBe(200);
+    expect(await primera.json()).toMatchObject({ model: MODELO, dimensions: 1024, processed: 1, remaining: 1 });
+
+    const segunda = (await (await call("POST", "/v1/index/reindex", {})).json()) as { processed: number; remaining: number };
+    expect(segunda).toMatchObject({ processed: 1, remaining: 0 });
+
+    const sin = await env.DB.prepare("SELECT COUNT(*) AS n FROM documents WHERE embedding_model <> ?").bind(MODELO).first<{ n: number }>();
+    expect(sin?.n).toBe(0);
+    const pendientes = await env.DB.prepare("SELECT COUNT(*) AS n FROM documents WHERE index_state <> 'indexed'").first<{ n: number }>();
+    expect(pendientes?.n).toBe(0);
+    expect(vectorCalls.upsert.flat()).toHaveLength(2);
+  });
+
+  it("reindex sin cuerpo usa el tamaño de lote por defecto", async () => {
+    await call("PUT", "/v1/documents", { ...docBase, chunks: fragmentos(["uno"]) });
+    await env.DB.exec("UPDATE documents SET embedding_model = 'viejo'");
+    const res = await worker.fetch(
+      new Request("https://storage.test/v1/index/reindex", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` } }),
+      testEnv(),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ processed: 1, remaining: 0 });
+  });
+});
+
+// ---------- Búsqueda léxica (fase 5) ----------
+
+async function guardar(url: string, textos: string[], metadata: Record<string, unknown> = { source: "html" }, title = ""): Promise<string> {
+  const res = await call("PUT", "/v1/documents", {
+    ...docBase,
+    url,
+    title,
+    content: textos.join("\n\n"),
+    metadata,
+    chunks: fragmentos(textos, "", url),
+  });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { id: string }).id;
+}
+
+async function buscar(body: Record<string, unknown>) {
+  const res = await call("POST", "/v1/search/lexical", body);
+  expect(res.status, JSON.stringify(body)).toBe(200);
+  return (await res.json()) as {
+    results: { url: string; snippet: string; score: number; heading: string }[];
+    total: number;
+    limit: number;
+    offset: number;
+  };
+}
+
+describe("búsqueda léxica", () => {
+  it("encuentra palabras y devuelve el fragmento destacado", async () => {
+    await guardar("https://lex.org/cache", ["La caché del navegador guarda recursos."], { source: "html" }, "Caché");
+    const r = await buscar({ query: "navegador" });
+    expect(r.total).toBe(1);
+    expect(r.results[0].url).toBe("https://lex.org/cache");
+    expect(r.results[0].snippet).toContain("<mark>navegador</mark>");
+  });
+
+  it("las palabras sin acento encuentran las que llevan acento", async () => {
+    await guardar("https://lex.org/acentos", ["Diseño de la arquitectura"]);
+    expect((await buscar({ query: "diseno" })).total).toBe(1);
+  });
+
+  it("las frases entre comillas exigen la secuencia exacta", async () => {
+    await guardar("https://lex.org/frase", ["el navegador guarda la caché del sitio"]);
+    await guardar("https://lex.org/separadas", ["la caché es lenta y el navegador la omite"]);
+    const r = await buscar({ query: '"caché del sitio"' });
+    expect(r.results.map((x) => x.url)).toEqual(["https://lex.org/frase"]);
+    expect((await buscar({ query: "caché navegador" })).total).toBe(2); // sin comillas: las dos palabras, en cualquier orden
+  });
+
+  it("BM25: el fragmento con más apariciones y menos texto sube en el ranking", async () => {
+    await guardar("https://lex.org/poco", ["un texto largo sobre muchas cosas distintas, donde aparece el término rareza una vez y todo lo demás rellena el fragmento"]);
+    await guardar("https://lex.org/mucho", ["rareza, rareza y más rareza: este fragmento trata solo de rareza"]);
+    const r = await buscar({ query: "rareza" });
+    expect(r.results[0].url).toBe("https://lex.org/mucho");
+    expect(r.results[0].score).toBeGreaterThan(r.results[1].score);
+  });
+
+  it("los caracteres de sintaxis de FTS5 se tratan como texto y no fallan", async () => {
+    await guardar("https://lex.org/sintaxis", ["consulta con comillas y OR NOT *"]);
+    for (const q of ['"sin cerrar', "OR", "NOT ( ) * ^", 'a"b', "NEAR(x y)"]) {
+      const r = await buscar({ query: q });
+      expect(r.total).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("filtra por source y por prefijo de URL", async () => {
+    await guardar("https://filtro.org/a", ["palabra comun"], { source: "html" });
+    await guardar("https://filtro.org/b", ["palabra comun"], { source: "markdown" });
+    await guardar("https://otro.net/c", ["palabra comun"], { source: "html" });
+    expect((await buscar({ query: "comun", source: "markdown" })).results.map((x) => x.url)).toEqual(["https://filtro.org/b"]);
+    const porHost = (await buscar({ query: "comun", url_prefix: "https://filtro.org/" })).results.map((x) => x.url).sort();
+    expect(porHost).toEqual(["https://filtro.org/a", "https://filtro.org/b"]);
+    expect((await buscar({ query: "comun", url_prefix: "https://filtro.org/%" })).total).toBe(0); // % es literal
+  });
+
+  it("pagina con limit, offset y total", async () => {
+    for (let i = 0; i < 5; i++) {
+      await guardar(`https://pag.org/${i}`, [`coincidencia ${"x".repeat(i)}`]);
+    }
+    const todas = await buscar({ query: "coincidencia", limit: 50 });
+    expect(todas.total).toBe(5);
+    const pagina = await buscar({ query: "coincidencia", limit: 2, offset: 2 });
+    expect(pagina.total).toBe(5);
+    expect(pagina.results).toHaveLength(2);
+    expect(pagina.results.map((x) => x.url)).toEqual(todas.results.slice(2, 4).map((x) => x.url));
+  });
+
+  it("valida la entrada", async () => {
+    expect((await call("POST", "/v1/search/lexical", { query: "   " })).status).toBe(400);
+    expect((await call("POST", "/v1/search/lexical", { query: '""' })).status).toBe(400);
+    expect((await call("POST", "/v1/search/lexical", { query: "x", limit: 0 })).status).toBe(400);
+    expect((await call("POST", "/v1/search/lexical", { query: "x", source: "pdf" })).status).toBe(400);
+    expect((await call("POST", "/v1/search/lexical", { query: "x", url_prefix: "ftp://a" })).status).toBe(400);
+    expect((await call("POST", "/v1/search/lexical", { query: "x", offset: -1 })).status).toBe(400);
+  });
+
+  it("los documentos borrados dejan de aparecer", async () => {
+    const id = await guardar("https://lex.org/borrame", ["termino unico para borrar"]);
+    expect((await buscar({ query: "unico" })).total).toBe(1);
+    await call("DELETE", `/v1/documents/${id}`);
+    expect((await buscar({ query: "unico" })).total).toBe(0);
+  });
+});
+
+describe("evaluación de relevancia léxica", () => {
+  // Conjunto pequeño y fijo: cada consulta tiene un documento relevante. Se mide MRR (rango recíproco medio).
+  const corpus: [string, string[]][] = [
+    ["https://ev.org/git", ["Cómo crear una rama con git checkout -b y subirla con git push."]],
+    ["https://ev.org/nats", ["NATS JetStream guarda los mensajes en streams y consumidores durables."]],
+    ["https://ev.org/postgres", ["PostgreSQL usa VACUUM para recuperar espacio de filas muertas."]],
+    ["https://ev.org/cloudflare", ["D1 es la base SQL de Cloudflare; Vectorize guarda vectores para búsqueda."]],
+    ["https://ev.org/cache", ["La caché HTTP usa ETag y Last-Modified para validar respuestas."]],
+    ["https://ev.org/go", ["Go compila binarios estáticos y su módulo se declara en go.mod."]],
+  ];
+  const consultas: { q: string; relevante: string }[] = [
+    { q: "rama git push", relevante: "https://ev.org/git" },
+    { q: "JetStream consumidores", relevante: "https://ev.org/nats" },
+    { q: "VACUUM filas", relevante: "https://ev.org/postgres" },
+    { q: "Vectorize vectores", relevante: "https://ev.org/cloudflare" },
+    { q: "ETag validar", relevante: "https://ev.org/cache" },
+    { q: "binarios estáticos", relevante: "https://ev.org/go" },
+    { q: '"base SQL"', relevante: "https://ev.org/cloudflare" },
+  ];
+
+  it("cada consulta encuentra su documento relevante; MRR = 1", async () => {
+    for (const [url, textos] of corpus) await guardar(url, textos);
+    let suma = 0;
+    for (const { q, relevante } of consultas) {
+      const r = await buscar({ query: q, limit: 10 });
+      const rango = r.results.findIndex((x) => x.url === relevante) + 1;
+      expect(rango, `"${q}" debe encontrar ${relevante}`).toBeGreaterThan(0);
+      suma += 1 / rango;
+    }
+    const mrr = suma / consultas.length;
+    expect(mrr).toBe(1);
+  });
+});
