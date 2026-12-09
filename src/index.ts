@@ -97,6 +97,9 @@ async function route(req: Request, url: URL, env: Env): Promise<Response> {
   if (path === "/v1/search/hybrid" && req.method === "POST") {
     return searchHybrid(req, env);
   }
+  if (path === "/v1/rerank" && req.method === "POST") {
+    return rerank(req, env);
+  }
   if (path === "/v1/index/pending" && req.method === "GET") {
     return listPending(url, env);
   }
@@ -544,6 +547,52 @@ interface Hit {
   title: string;
   language: string;
   snippet: string;
+}
+
+const RERANK_MODEL = "@cf/baai/bge-reranker-base";
+const MAX_RERANK_PASSAGES = 50;
+const MAX_RERANK_TEXT = 4_000;
+
+/**
+ * POST /v1/rerank: puntúa textos contra una consulta con un modelo reranker (cross-encoder).
+ * Body: {query, passages: [{id, text}]}. Devuelve {scores: [{id, score}]} con score en (0, 1), de mayor a menor.
+ * El modelo devuelve logits; se pasan por sigmoid para que los umbrales de quien llama no dependan del modelo.
+ */
+async function rerank(req: Request, env: Env): Promise<Response> {
+  const body = await readJSON(req);
+  const query = requireString(body.query, "query", 1_000).trim();
+  if (!Array.isArray(body.passages) || body.passages.length === 0) {
+    throw new HttpError(400, "passages es obligatorio");
+  }
+  if (body.passages.length > MAX_RERANK_PASSAGES) {
+    throw new HttpError(400, `passages supera ${MAX_RERANK_PASSAGES} elementos`);
+  }
+  const passages = body.passages.map((p: unknown, i: number) => {
+    if (typeof p !== "object" || p === null) throw new HttpError(400, `passages[${i}] debe ser un objeto`);
+    const { id, text } = p as Record<string, unknown>;
+    return {
+      id: requireString(id, `passages[${i}].id`, 200),
+      text: requireString(text, `passages[${i}].text`, MAX_RERANK_TEXT),
+    };
+  });
+
+  // The generated Ai types predate this model, so the model name is checked here instead of by the compiler.
+  const ai = env.AI as unknown as { run(model: string, input: unknown): Promise<unknown> };
+  const out = (await ai.run(RERANK_MODEL, {
+    query,
+    contexts: passages.map((p) => ({ text: p.text })),
+  })) as { response?: { id: number; score: number }[] };
+  const ranked = out.response;
+  if (!ranked || ranked.length !== passages.length) {
+    throw new Error("Workers AI no devolvió una puntuación por texto");
+  }
+  const scores = ranked.map((r) => {
+    const passage = passages[r.id];
+    if (!passage) throw new Error("Workers AI devolvió un índice fuera de rango");
+    return { id: passage.id, score: 1 / (1 + Math.exp(-r.score)) };
+  });
+  scores.sort((a, b) => b.score - a.score);
+  return json({ scores });
 }
 
 /**

@@ -624,3 +624,48 @@ describe("vectores por fragmento (fase 6)", () => {
     expect(fuseHits([h("x")], [h("x")])[0].score).toBe(1);
   });
 });
+
+describe("rerank", () => {
+  // Doble del reranker: devuelve logits, en el orden de los textos recibidos, como el modelo real.
+  const rerankCalls: { query: string; contexts: { text: string }[] }[] = [];
+  const logitsAI = {
+    run: async (model: string, input: { query: string; contexts: { text: string }[] }) => {
+      expect(model).toBe("@cf/baai/bge-reranker-base");
+      rerankCalls.push(input);
+      return { response: input.contexts.map((c, i) => ({ id: i, score: c.text.length > 5 ? 2 : -2 })) };
+    },
+  } as unknown as Ai;
+  const rerankEnv = () => ({ ...env, AI: logitsAI, STORAGE_TOKEN: TOKEN });
+  const rerankReq = (body: unknown, token = TOKEN) =>
+    worker.fetch(
+      new Request("https://storage.test/v1/rerank", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      rerankEnv(),
+    );
+
+  it("devuelve un score de 0 a 1 por id, de mayor a menor", async () => {
+    const res = await rerankReq({
+      query: "cache headers",
+      passages: [
+        { id: "c1", text: "hi" },
+        { id: "c2", text: "Cache-Control sets max-age for responses" },
+      ],
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { scores: { id: string; score: number }[] };
+    expect(body.scores.map((s) => s.id)).toEqual(["c2", "c1"]);
+    expect(body.scores[0].score).toBeCloseTo(1 / (1 + Math.exp(-2)), 6);
+    expect(body.scores[1].score).toBeCloseTo(1 / (1 + Math.exp(2)), 6);
+    expect(rerankCalls.at(-1)?.query).toBe("cache headers");
+  });
+
+  it("rechaza lotes demasiado grandes, textos vacíos y peticiones sin token", async () => {
+    const many = Array.from({ length: 51 }, (_, i) => ({ id: `c${i}`, text: "x" }));
+    expect((await rerankReq({ query: "q", passages: many })).status).toBe(400);
+    expect((await rerankReq({ query: "q", passages: [{ id: "c1", text: "" }] })).status).toBe(400);
+    expect((await rerankReq({ query: "q", passages: [{ id: "c1", text: "x" }] }, "otro")).status).toBe(401);
+  });
+});
